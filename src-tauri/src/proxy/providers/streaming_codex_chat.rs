@@ -400,6 +400,34 @@ impl ChatToResponsesState {
         (!self.reasoning.text.trim().is_empty()).then(|| self.reasoning.text.trim().to_string())
     }
 
+    fn infer_missing_tool_name(&mut self, chat_index: usize) -> bool {
+        let Some(arguments) = self
+            .tools
+            .get(&chat_index)
+            .filter(|state| state.name.is_empty())
+            .map(|state| state.arguments.clone())
+        else {
+            return false;
+        };
+        let Some(inferred_name) = self.tool_context.infer_chat_name_from_arguments(&arguments)
+        else {
+            return false;
+        };
+
+        let Some(state) = self.tools.get_mut(&chat_index) else {
+            return false;
+        };
+        if !state.name.is_empty() {
+            return false;
+        }
+
+        log::info!(
+            "[Codex] inferred missing Chat tool_call name from argument schema: chat_index={chat_index}, tool={inferred_name}"
+        );
+        state.name = inferred_name;
+        true
+    }
+
     fn push_tool_call_delta(&mut self, tool_call: &Value, reasoning: Option<&str>) -> Vec<Bytes> {
         let chat_index = tool_call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let id_delta = tool_call
@@ -410,6 +438,8 @@ impl ChatToResponsesState {
         let name_delta = function
             .get("name")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
             .map(str::to_string);
         let args_delta = function
             .get("arguments")
@@ -429,7 +459,14 @@ impl ChatToResponsesState {
                 state.call_id = id;
             }
             if let Some(name) = name_delta {
-                state.name = name;
+                if state.name.is_empty() {
+                    state.name = name;
+                } else if state.name != name {
+                    log::warn!(
+                        "[Codex] upstream Chat tool_call name changed after partial stream: chat_index={chat_index}, original={}, new={name}",
+                        state.name
+                    );
+                }
             }
             if !args_delta.is_empty() {
                 state.arguments.push_str(&args_delta);
@@ -441,7 +478,7 @@ impl ChatToResponsesState {
                 }
             }
 
-            if !state.added && (!state.call_id.is_empty() || !state.name.is_empty()) {
+            if !state.added && !state.name.is_empty() {
                 should_add = true;
                 pending_arguments = state.arguments.clone();
             } else if state.added {
@@ -462,9 +499,6 @@ impl ChatToResponsesState {
             state.added = true;
             if state.call_id.is_empty() {
                 state.call_id = format!("call_{chat_index}");
-            }
-            if state.name.is_empty() {
-                state.name = "unknown_tool".to_string();
             }
             state.output_index = Some(assigned);
             let is_custom_tool = self.tool_context.is_custom_tool_chat_name(&state.name);
@@ -669,6 +703,8 @@ impl ChatToResponsesState {
             if self.tools.get(&key).map(|state| state.done).unwrap_or(true) {
                 continue;
             }
+
+            self.infer_missing_tool_name(key);
 
             if self
                 .tools
@@ -1074,6 +1110,55 @@ mod tests {
         assert!(output.contains("event: response.function_call_arguments.done"));
         assert!(output.contains("\"type\":\"function_call\""));
         assert!(output.contains("\"call_id\":\"call_1\""));
+    }
+
+    #[tokio::test]
+    async fn infers_missing_streamed_tool_call_name_from_arguments() {
+        let request = json!({
+            "model": "gpt-5.4",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "exec_command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "cmd": {"type": "string"},
+                            "workdir": {"type": "string"},
+                            "yield_time_ms": {"type": "integer"},
+                            "max_output_tokens": {"type": "integer"}
+                        },
+                        "required": ["cmd"]
+                    }
+                },
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }
+            ]
+        });
+        let context =
+            super::super::transform_codex_chat::build_codex_tool_context_from_request(&request);
+        let output = collect_with_context(
+            vec![
+                "data: {\"id\":\"chatcmpl_missing_name\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_shell\",\"type\":\"function\",\"function\":{}}]}}]}\n\n",
+                "data: {\"id\":\"chatcmpl_missing_name\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"cmd\\\":\\\"git status --short\\\",\\\"workdir\\\":\\\"/tmp\\\",\\\"yield_time_ms\\\":10000,\\\"max_output_tokens\\\":12000}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            context,
+        )
+        .await;
+
+        assert!(output.contains("\"type\":\"function_call\""));
+        assert!(output.contains("\"call_id\":\"call_shell\""));
+        assert!(output.contains("\"name\":\"exec_command\""));
+        assert!(!output.contains("\"name\":\"\""));
+        assert!(!output.contains("unknown_tool"));
     }
 
     #[tokio::test]

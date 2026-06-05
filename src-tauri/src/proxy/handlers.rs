@@ -24,9 +24,9 @@ use super::{
         transform_codex_chat, transform_gemini, transform_responses,
     },
     response_processor::{
-        create_logged_passthrough_stream, process_response, read_decoded_body,
-        strip_entity_headers_for_rebuilt_body, strip_hop_by_hop_response_headers,
-        usage_logging_enabled, SseUsageCollector,
+        create_logged_passthrough_stream, log_codex_stream_completion_summary, process_response,
+        read_decoded_body, strip_entity_headers_for_rebuilt_body,
+        strip_hop_by_hop_response_headers, usage_logging_enabled, SseUsageCollector,
     },
     server::ProxyState,
     sse::{strip_sse_field, take_sse_block},
@@ -722,15 +722,25 @@ async fn handle_codex_chat_to_responses_transform(
             let request_model = ctx.request_model.clone();
             let start_time = ctx.start_time;
             let session_id = ctx.session_id.clone();
+            let tag = ctx.tag;
 
             Some(SseUsageCollector::new(
                 start_time,
                 Some(codex_stream_usage_event_filter),
                 move |events, first_token_ms| {
+                    let latency_ms = start_time.elapsed().as_millis() as u64;
+                    log_codex_stream_completion_summary(
+                        tag,
+                        &events,
+                        status.as_u16(),
+                        &request_model,
+                        latency_ms,
+                        first_token_ms,
+                    );
+
                     let usage =
                         TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
                     let model = usage.model.clone().unwrap_or_else(|| request_model.clone());
-                    let latency_ms = start_time.elapsed().as_millis() as u64;
 
                     let state = state.clone();
                     let provider_id = provider_id.clone();

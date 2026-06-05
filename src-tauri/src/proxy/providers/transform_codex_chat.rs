@@ -78,6 +78,95 @@ impl CodexToolContext {
             .is_some_and(|spec| matches!(&spec.kind, CodexToolKind::Custom))
     }
 
+    pub(crate) fn infer_chat_name_from_arguments(&self, arguments: &str) -> Option<String> {
+        let args = serde_json::from_str::<Value>(arguments).ok()?;
+        let args = args.as_object()?;
+        if args.is_empty() {
+            return None;
+        }
+
+        let arg_keys = args.keys().map(String::as_str).collect::<Vec<_>>();
+        let mut best_match: Option<(String, usize)> = None;
+        let mut has_tie = false;
+
+        for chat_tool in &self.chat_tools {
+            let Some(function) = chat_tool.get("function") else {
+                continue;
+            };
+            let Some(chat_name) = function
+                .get("name")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let parameters = function.get("parameters").unwrap_or(&Value::Null);
+            let properties = parameters
+                .get("properties")
+                .and_then(|value| value.as_object());
+            let required = parameters
+                .get("required")
+                .and_then(|value| value.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            if properties.is_none() && required.is_empty() {
+                continue;
+            }
+            if required
+                .iter()
+                .any(|required_key| !arg_keys.iter().any(|key| *key == *required_key))
+            {
+                continue;
+            }
+
+            let property_matches = properties
+                .map(|properties| {
+                    arg_keys
+                        .iter()
+                        .filter(|key| {
+                            properties
+                                .keys()
+                                .any(|property_key| property_key.as_str() == **key)
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if property_matches == 0 {
+                continue;
+            }
+
+            let unknown_args = arg_keys.len().saturating_sub(property_matches);
+            if unknown_args > 0 && !schema_allows_additional_properties(parameters) {
+                continue;
+            }
+
+            let score = (property_matches * 2 + required.len() * 4).saturating_sub(unknown_args);
+            match best_match.as_ref() {
+                Some((_, best_score)) if score < *best_score => {}
+                Some((_, best_score)) if score == *best_score => {
+                    has_tie = true;
+                }
+                _ => {
+                    best_match = Some((chat_name.to_string(), score));
+                    has_tie = false;
+                }
+            }
+        }
+
+        if has_tie {
+            None
+        } else {
+            best_match.map(|(chat_name, _)| chat_name)
+        }
+    }
+
     fn chat_name_for_response_function(&self, name: &str, namespace: Option<&str>) -> String {
         if let Some(namespace) = namespace.filter(|value| !value.is_empty()) {
             if let Some(chat_name) = self
@@ -1016,6 +1105,14 @@ fn responses_tool_name(tool: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn schema_allows_additional_properties(parameters: &Value) -> bool {
+    match parameters.get("additionalProperties") {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Object(_)) => true,
+        _ => false,
+    }
+}
+
 fn responses_function_tool_to_chat_tool(tool: &Value, chat_name: &str) -> Option<Value> {
     if tool.get("type").and_then(|v| v.as_str()) != Some("function") {
         return None;
@@ -1353,15 +1450,22 @@ fn chat_tool_call_to_response_item(
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("call_{index}"));
     let function = tool_call.get("function").unwrap_or(&Value::Null);
-    let name = function.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let arguments = canonicalize_tool_arguments(function.get("arguments"));
+    let name = function
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| tool_context.infer_chat_name_from_arguments(&arguments))
+        .unwrap_or_default();
 
-    let item_id = response_tool_call_item_id_from_chat_name(&call_id, name, tool_context);
+    let item_id = response_tool_call_item_id_from_chat_name(&call_id, &name, tool_context);
     response_tool_call_item_from_chat_name(
         &item_id,
         "completed",
         &call_id,
-        name,
+        &name,
         &arguments,
         reasoning,
         tool_context,
@@ -1378,18 +1482,21 @@ fn chat_legacy_function_call_to_response_item(
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty())
         .unwrap_or("call_0");
-    let name = function_call
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let name = function_call.get("name").and_then(|v| v.as_str());
     let arguments = canonicalize_tool_arguments(function_call.get("arguments"));
+    let name = name
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| tool_context.infer_chat_name_from_arguments(&arguments))
+        .unwrap_or_default();
 
-    let item_id = response_tool_call_item_id_from_chat_name(call_id, name, tool_context);
+    let item_id = response_tool_call_item_id_from_chat_name(call_id, &name, tool_context);
     response_tool_call_item_from_chat_name(
         &item_id,
         "completed",
         call_id,
-        name,
+        &name,
         &arguments,
         reasoning,
         tool_context,
@@ -2614,6 +2721,66 @@ mod tests {
             "Gmail search emails"
         );
         assert_eq!(result["output"][0]["arguments"]["limit"], 10);
+    }
+
+    #[test]
+    fn chat_response_to_responses_infers_missing_tool_call_name_from_arguments() {
+        let request = json!({
+            "model": "gpt-5.4",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "exec_command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "cmd": {"type": "string"},
+                            "workdir": {"type": "string"},
+                            "yield_time_ms": {"type": "integer"},
+                            "max_output_tokens": {"type": "integer"}
+                        },
+                        "required": ["cmd"]
+                    }
+                },
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }
+            ],
+            "input": "Check git status."
+        });
+        let context = build_codex_tool_context_from_request(&request);
+        let chat = json!({
+            "id": "chatcmpl_missing_name",
+            "object": "chat.completion",
+            "created": 123,
+            "model": "gpt-5.4",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_shell",
+                        "type": "function",
+                        "function": {
+                            "arguments": "{\"cmd\":\"git status --short\",\"workdir\":\"/tmp\",\"yield_time_ms\":10000,\"max_output_tokens\":12000}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let result = chat_completion_to_response_with_context(chat, &context).unwrap();
+
+        assert_eq!(result["output"][0]["type"], "function_call");
+        assert_eq!(result["output"][0]["call_id"], "call_shell");
+        assert_eq!(result["output"][0]["name"], "exec_command");
+        assert_ne!(result["output"][0]["name"], "");
     }
 
     #[test]
